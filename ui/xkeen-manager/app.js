@@ -538,6 +538,7 @@ const LOCALES = {
     invalidIdentity: "Некорректный профиль или повтор rimeId. Список сохранён без изменений.",
     staleActive: "Активный ключ исчез из подписки. Сохранён последний вариант.",
     masqueDisabled: "MASQUE недоступен. Проверь ядро Xray.",
+    balancerProbe: "Проверка выбранного профиля…",
     tunnelVerified: "Туннель работает",
     probeAvailable: "TCP {address}:{port} \u0434\u043e\u0441\u0442\u0443\u043f\u0435\u043d{ipPart}",
     probeFailed: "\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u043d\u0435 \u043f\u0440\u043e\u0448\u043b\u0430",
@@ -792,6 +793,7 @@ const LOCALES = {
     invalidIdentity: "Invalid transport or duplicate rimeId. List unchanged.",
     staleActive: "Active key missing upstream. Last profile retained.",
     masqueDisabled: "MASQUE unavailable. Check the Xray core.",
+    balancerProbe: "Checking the selected profile…",
     tunnelVerified: "Tunnel verified",
     probeAvailable: "TCP {address}:{port} is reachable{ipPart}",
     probeFailed: "Probe failed",
@@ -1319,7 +1321,7 @@ function bindTopLevel() {
     if (!profile) return;
     const config = getActiveProxyConfig(profile);
     els.probeProxyBtn.disabled = true;
-    const toast = showToast(formatMessage(T.toastProbing || "Проверка {addr}:{port}...", { addr: config.address, port: config.port }), { kind: "progress" });
+    const toast = showToast(config.protocol === "xray-profile" ? T.balancerProbe : formatMessage(T.toastProbing || "Проверка {addr}:{port}...", { addr: config.address, port: config.port }), { kind: "progress" });
     try {
       const probe = await probeProxy(config);
       if (probe.ok) {
@@ -1628,6 +1630,7 @@ function bindTopLevel() {
     // step so the user sees WHICH one failed, not a generic "Save failed".
     let step = "state";
     try {
+      await validateSubscriptionProfile(getActiveProfile());
       const selected = getActiveProxyConfig(getActiveProfile());
       if (!canActivate(selected)) throw new Error(T.masqueDisabled);
       buildOutboundsDocument(getActiveProfile());
@@ -2293,6 +2296,15 @@ async function restartService(svc) {
 }
 
 async function probeProxy(config) {
+  if (config.protocol === "xray-profile") {
+    const profile = getActiveProfile();
+    const pool = buildOutboundsDocument(profile);
+    const response = await fetchWithTimeout(PROBE_URL, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tunnel: pool.outbounds[0], pool, routing: buildRoutingDocument(profile).routing })
+    });
+    return await parseResponseOrThrow(response);
+  }
   if (!canActivate(config)) throw new Error(T.masqueDisabled);
   const tunnel = config.network === "xhttp" || config.protocol === "masque" || config.protocol === "hysteria2";
   const response = await fetchWithTimeout(PROBE_URL, {
@@ -2726,6 +2738,46 @@ function renderPreview() {
   ].join("");
 }
 
+// Check routes, geo assets and transports together before the first write.
+async function validateSubscriptionProfile(profile) {
+  if (getActiveProxyConfig(profile).protocol !== "xray-profile") return;
+  const response = await fetchWithTimeout(PROBE_URL, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...buildOutboundsDocument(profile), ...buildRoutingDocument(profile) })
+  }, 45000);
+  const result = await parseResponseOrThrow(response);
+  if (!result.validated) throw new Error("Xray profile validation failed");
+}
+
+// Scope provider tags and selectors so even a prefix like "d" cannot pick
+// the router's own direct outbound. Local bypass rules remain authoritative.
+function profileOutbounds(config) {
+  const { outbounds, observatory, burstObservatory } = readXrayDocument(config.document);
+  const result = { outbounds: [
+    { tag: "vless-reality", protocol: "loopback", settings: { inboundTag: "subscription-in" } },
+    ...outbounds.map(o => ({ ...o, tag: "feed-" + o.tag })),
+    { tag: "direct", protocol: "freedom" }
+  ] };
+  for (const [key, monitor] of Object.entries({ observatory, burstObservatory })) {
+    if (monitor) result[key] = { ...monitor, subjectSelector: monitor.subjectSelector.map(s => "feed-" + s) };
+  }
+  return result;
+}
+
+function profileRouting(config, localRules) {
+  const { routing, outbounds } = readXrayDocument(config.document);
+  const inboundTag = ["subscription-in"];
+  const rules = routing.rules.map(rule => rule.outboundTag
+    ? { ...rule, inboundTag, outboundTag: "feed-" + rule.outboundTag } : { ...rule, inboundTag });
+  // Xray's implicit default is the first outbound of the selected document.
+  rules.push({ type: "field", inboundTag, outboundTag: "feed-" + outbounds[0].tag });
+  const balancers = routing.balancers.map(b => ({
+    ...b, selector: b.selector.map(s => "feed-" + s),
+    ...(b.fallbackTag ? { fallbackTag: "feed-" + b.fallbackTag } : {})
+  }));
+  return { routing: { ...routing, rules: [...rules, ...localRules], balancers } };
+}
+
 function buildRoutingDocument(inputState) {
   const inboundTags = ["redirect"];
   const rules = [];
@@ -2786,12 +2838,10 @@ function buildRoutingDocument(inputState) {
     outboundTag: inputState.fallbackOutbound || "direct"
   });
 
-  return {
-    routing: {
-      domainStrategy: inputState.domainStrategy || "IPIfNonMatch",
-      rules
-    }
-  };
+  const routing = { domainStrategy: inputState.domainStrategy || "IPIfNonMatch", rules };
+  const selected = inputState.proxies?.length ? getActiveProxyConfig(inputState) : null;
+  if (selected?.protocol === "xray-profile") return profileRouting(selected, rules);
+  return { routing };
 }
 
 function updateGroup(id, patch) {
@@ -3100,6 +3150,7 @@ function formatLastFetched(ts) {
 }
 
 function securityBadge(config) {
+  if (config.protocol === "xray-profile") return "Xray";
   const sec = (config.security || "none").toLowerCase();
   const net = (config.network || "tcp").toLowerCase();
   const proto = (config.protocol || "vless").toLowerCase();
@@ -3345,7 +3396,9 @@ function renderActiveProxyList(profile) {
           <span>${escapeHtml(srcLabel)}</span>
           <span>·</span>
           <span class="card-badge">${escapeHtml(securityBadge(p.config))}</span>
-          <span>${escapeHtml(p.config.address)}:${p.config.port}</span>
+          <span>${p.config.protocol === "xray-profile"
+            ? (currentLang === "ru" ? "Балансировщиков" : "Balancers") + " · " + p.config.document.routing.balancers.length
+            : escapeHtml(p.config.address) + ":" + p.config.port}</span>
         </div>
       </div>
     `;
@@ -3500,6 +3553,7 @@ function setActiveProxy(proxyId) {
   profile.activeProxyId = proxyId;
   persistState();
   renderActiveProxyList(profile);
+  renderPreview();
 }
 
 async function fetchSubscriptionViaBackend(url, sendHwid = false) {
@@ -3684,6 +3738,7 @@ function buildOutboundsDocument(profile) {
   const protocol = (config.protocol || "vless").toLowerCase();
 
   if (!validTransport(config)) throw new Error("Invalid transport profile");
+  if (protocol === "xray-profile") return profileOutbounds(config);
   if (protocol === "masque") {
     const masqueSettings = { headers: { Authorization: config.authorization } };
     if (config.path) masqueSettings.path = config.path;
@@ -3904,6 +3959,7 @@ function isMuxConfigEmpty(config) {
 }
 
 function normalizeProxyConfig(config) {
+  if (config?.protocol === "xray-profile") return { ...config };
   return {
     ...createDefaultProxyConfig(),
     ...(config || {})
@@ -3931,6 +3987,7 @@ if (typeof globalThis.atob !== "function") {
 
 // Shared by the browser and QuickJS. Never log a legacy key (contains credentials).
 function transportKey(c, legacy = false) {
+  if (c.protocol === "xray-profile") return JSON.stringify([c.protocol, c.name]);
   const protocol = c.protocol || "vless";
   if (!legacy && c.rimeId) return JSON.stringify([protocol, c.rimeId]);
   const d = c.xhttpExtra?.downloadSettings;
@@ -3982,6 +4039,9 @@ function mergeSubscription(profile, source, configs, makeId) {
   const active = missing.find(p => p.id === profile.activeProxyId);
   if (active) next.push({ ...active, stale: true });
   profile.proxies = [...all.filter(p => p.source !== source), ...next];
+  if (!profile.activeProxyId && profile.proxies[0]?.config.protocol === "xray-profile") {
+    profile.activeProxyId = profile.proxies[0].id;
+  }
   return { added, kept: used.size, removed: missing.length - Number(!!active), activeRemoved: !!active };
 }
 
@@ -3991,6 +4051,11 @@ function validEndpoint(host, port) {
 }
 
 function validTransport(c) {
+  if (c.protocol === "xray-profile") {
+    try {
+      return typeof c.name === "string" && !!c.name.trim() && !!readXrayDocument(c.document);
+    } catch { return false; }
+  }
   if (c.rimeId !== undefined && (typeof c.rimeId !== "string" || !/^[A-Za-z0-9_-]{1,96}$/.test(c.rimeId))) return false;
   const single = list => Array.isArray(list) && list.length === 1 && ["h2", "h3"].includes(list[0]);
   const record = obj => obj && typeof obj === "object" && !Array.isArray(obj);
@@ -4386,8 +4451,9 @@ function parseXraySubscriptionOutbound(outbound) {
     return validTransport(config) ? config : null;
   }
   if (!["vless", "vmess"].includes(protocol)) return null;
-  const server = outbound.settings?.vnext?.[0];
-  const user = server?.users?.[0];
+  // Xray JSON subscriptions can use the flat VLESS settings form.
+  const server = outbound.settings?.vnext?.[0] || (protocol === "vless" ? outbound.settings : null);
+  const user = server?.users?.[0] || (protocol === "vless" ? server : null);
   const address = String(server?.address || "").trim();
   const port = Number(server?.port);
   const uuid = String(user?.id || "");
@@ -4440,8 +4506,130 @@ function decodeSubscriptionBody(encoded) {
   return body;
 }
 
+// An Xray document is one selectable snapshot. Never flatten its outbounds
+// or install provider-controlled listeners, logging, API or process settings.
+function readXrayDocument(doc) {
+  const check = ok => { if (!ok) throw new Error("Invalid Xray subscription profile"); };
+  const pick = (obj, keys) => Object.fromEntries(keys.split(" ")
+    .filter(k => obj?.[k] !== undefined).map(k => [k, obj[k]]));
+  const tag = s => typeof s === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(s);
+  const tags = new Set(), pools = new Set();
+  const routing = doc.routing;
+  check(Array.isArray(doc.outbounds) && doc.outbounds.length && doc.outbounds.length <= 256);
+  const outbounds = doc.outbounds.map(o => {
+    check(tag(o.tag) && !tags.has(o.tag));
+    tags.add(o.tag);
+    const out = pick(o, "tag protocol");
+    if (["freedom", "blackhole", "dns"].includes(o.protocol)) {
+      check(!Object.keys(o.settings || {}).length);
+      return out;
+    }
+    check(["vless", "vmess", "hysteria"].includes(o.protocol) && !o.proxySettings);
+    const stream = o.streamSettings || {};
+    const net = stream.network || "tcp";
+    check(["tcp", "raw", "ws", "grpc", "xhttp", "hysteria"].includes(net));
+    check(["none", "tls", "reality"].includes(stream.security || "none"));
+    check(!stream.sockopt?.dialerProxy);
+    const transport = pick(stream, "network security tcpSettings rawSettings wsSettings grpcSettings");
+    if (stream.tlsSettings) transport.tlsSettings = pick(stream.tlsSettings,
+      "serverName fingerprint alpn enableSessionResumption pinnedPeerCertSha256 verifyPeerCertInNames");
+    if (stream.realitySettings) transport.realitySettings = pick(stream.realitySettings,
+      "serverName fingerprint publicKey password shortId spiderX mldsa65Verify");
+    if (stream.sockopt) transport.sockopt = pick(stream.sockopt,
+      "domainStrategy tcpFastOpen tcpKeepAliveIdle tcpKeepAliveInterval tcpNoDelay tcpUserTimeout");
+    if (stream.xhttpSettings) {
+      const http = stream.xhttpSettings;
+      check(!http.downloadSettings && (!http.extra || (typeof http.extra === "object"
+        && !Object.keys(http.extra).some(k => k.toLowerCase() === "downloadsettings"))));
+      transport.xhttpSettings = pick(http, "path host mode headers xPaddingBytes extra");
+    }
+    if (o.protocol === "hysteria") {
+      check(net === "hysteria" && validEndpoint(o.settings.address, o.settings.port)
+        && stream.hysteriaSettings?.auth && stream.security === "tls");
+      out.settings = pick(o.settings, "address port version");
+      transport.hysteriaSettings = pick(stream.hysteriaSettings, "auth version");
+      if (stream.finalmask) transport.finalmask = pick(stream.finalmask, "quicParams");
+    } else {
+      const servers = o.settings.vnext || [{ ...o.settings, users: [o.settings] }];
+      check(servers.length === 1 && validEndpoint(servers[0].address, servers[0].port)
+        && servers[0].users?.length === 1 && servers[0].users[0].id);
+      out.settings = { vnext: servers.map(server => ({
+        ...pick(server, "address port"), users: [pick(server.users[0], "id flow encryption security alterId")]
+      })) };
+    }
+    out.streamSettings = transport;
+    return out;
+  });
+  const targets = outbounds.filter(o => o.streamSettings);
+  check(targets.length && Array.isArray(routing.rules) && Array.isArray(routing.balancers || []));
+  const selectors = list => {
+    check(Array.isArray(list) && list.length && list.every(s => tag(s)
+      && targets.some(o => o.tag.startsWith(s))));
+    return list;
+  };
+  const balancers = (routing.balancers || []).map(b => {
+    check(tag(b.tag) && !pools.has(b.tag) && (!b.fallbackTag || tags.has(b.fallbackTag)));
+    pools.add(b.tag);
+    check(["random", "roundRobin", "leastLoad", "leastPing"].includes(b.strategy?.type || "random"));
+    return { ...pick(b, "tag strategy fallbackTag"), selector: selectors(b.selector) };
+  });
+  const fields = "type domain ip network port protocol source sourcePort user attrs inboundTag ruleTag outboundTag balancerTag".split(" ");
+  const rules = routing.rules.map(rule => {
+    check((!rule.type || rule.type === "field") && Object.keys(rule).every(k => fields.includes(k)));
+    check(rule.outboundTag ? !rule.balancerTag && tags.has(rule.outboundTag)
+      : pools.has(rule.balancerTag));
+    // Provider-specific listeners cannot be reproduced on the router.
+    check(!rule.inboundTag?.length);
+    for (const list of [rule.domain, rule.ip, rule.source]) {
+      if (list) check(Array.isArray(list) && list.every(s => typeof s === "string" && !/^ext[^:]*:/i.test(s)));
+    }
+    return { ...rule, type: "field" };
+  });
+  const result = { outbounds, routing: { ...pick(routing, "domainStrategy domainMatcher"), rules, balancers } };
+  const url = "https://www.gstatic.com/generate_204";
+  const all = targets.map(o => o.tag);
+  const burst = doc.burstObservatory;
+  const normal = doc.observatory;
+  check(!burst || !normal);
+  // Keep the provider's probe scope. Do not fetch arbitrary URLs on the router.
+  if (burst || (!normal && balancers.some(b => b.strategy?.type === "leastLoad"))) {
+    const ping = burst?.pingConfig;
+    result.burstObservatory = {
+      subjectSelector: burst ? selectors(burst.subjectSelector) : all,
+      pingConfig: { destination: url, connectivity: "", httpMethod: "HEAD",
+        interval: ping?.interval || "2m", timeout: ping?.timeout || "7s",
+        sampling: Math.min(10, Math.max(1, Number(ping?.sampling) || 3)) }
+    };
+  } else if (normal || balancers.some(b => b.strategy?.type === "leastPing")) {
+    result.observatory = { subjectSelector: normal ? selectors(normal.subjectSelector) : all,
+      probeURL: url, probeInterval: normal?.probeInterval || "2m", enableConcurrency: !!normal?.enableConcurrency };
+  }
+  return result;
+}
+
+function parseXrayProfiles(text) {
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return null; }
+  const docs = Array.isArray(parsed) ? parsed : [parsed];
+  if (!docs.some(d => d?.routing && (d.remarks != null || d.routing.balancers?.length))) return null;
+  const names = new Set();
+  try {
+    const configs = docs.map(d => {
+      const name = typeof d.remarks === "string" && d.remarks.trim();
+      if (!name || names.has(name)) throw new Error("Missing or duplicate remarks");
+      names.add(name);
+      return { protocol: "xray-profile", name, document: readXrayDocument(d) };
+    });
+    return { configs, errors: [], groups: [] };
+  } catch {
+    return { configs: [], errors: [{ error: "Invalid Xray profile, routing or duplicate remarks" }], groups: [] };
+  }
+}
+
 // Accept URI-per-line feeds and JSON containing URI strings or native outbounds.
 function parseSubscriptionText(rawText) {
+  const profiles = parseXrayProfiles(rawText);
+  if (profiles) return profiles;
   const configs = [];
   const errors = [];
   const seen = new Set();
@@ -4719,6 +4907,10 @@ function sanitizeProxyPort(raw) {
 function normalizeProxyEntry(entry) {
   if (!entry || typeof entry !== "object") return null;
   const config = normalizeProxyConfig(entry.config);
+  if (config.protocol === "xray-profile") {
+    if (!validTransport(config) || !entry.source || entry.source === "manual") return null;
+    return { id: sanitizeId(entry.id, "proxy"), name: config.name, source: entry.source, config, stale: entry.stale === true };
+  }
   config.port = sanitizeProxyPort(config.port);
   const hasAuth = config.protocol === "masque" ? config.authorization
     : config.protocol === "hysteria2" ? config.password : config.uuid;

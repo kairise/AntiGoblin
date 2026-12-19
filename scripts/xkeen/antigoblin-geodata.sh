@@ -40,6 +40,9 @@ profile_uses_geodata() {
     any(.profiles[]?.groups[]?;
       any(.domains[]?; ascii_downcase | startswith("geosite:"))
       or any(.cidrs[]?; ascii_downcase | startswith("geoip:")))
+    or any(.profiles[]?.proxies[]?.config.document.routing.rules[]?;
+      any(.domain[]?; ascii_downcase | startswith("geosite:"))
+      or any(.ip[]?; ascii_downcase | startswith("geoip:")))
   ' "$STATE" >/dev/null 2>&1
 }
 

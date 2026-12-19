@@ -1395,8 +1395,20 @@ case "$REQUEST_METHOD" in
     fi
 
     if [ "$KIND" = "probe" ]; then
+      if jq -e '.outbounds and .routing' "$TMP_BODY" >/dev/null 2>&1; then
+        if XRAY_LOCATION_ASSET=/opt/etc/xray/dat "$XRAY_BIN" run -test -config "$TMP_BODY" >/dev/null 2>&1; then
+          json_ok '{"ok":true,"validated":true}'
+        else
+          json_err "Xray rejected the profile. Check transports, routing and Geo databases."
+        fi
+        rm -f "$TMP_BODY"
+        exit 0
+      fi
       if jq -e '.tunnel != null' "$TMP_BODY" >/dev/null 2>&1; then
         if ! jq -e --slurpfile live "$OUTBOUNDS_PATH" '.tunnel == ($live[0].outbounds[] | select(.tag=="vless-reality"))' "$TMP_BODY" >/dev/null 2>&1 ||
+           { jq -e '.pool != null' "$TMP_BODY" >/dev/null 2>&1 &&
+             ! jq -e --slurpfile live "$OUTBOUNDS_PATH" --slurpfile routes "$ROUTING_PATH" \
+               '.pool == $live[0] and .routing == $routes[0].routing' "$TMP_BODY" >/dev/null 2>&1; } ||
            { jq -e '.hy2 != null' "$TMP_BODY" >/dev/null 2>&1 &&
              ! jq -e --slurpfile live /opt/etc/sing-box/xkeen.json '.hy2 == ($live[0].outbounds[] | select(.tag=="proxy"))' "$TMP_BODY" >/dev/null 2>&1; }; then
           json_err "apply this profile before testing the tunnel"

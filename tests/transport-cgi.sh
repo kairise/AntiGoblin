@@ -45,15 +45,25 @@ echo '{"outbounds":[{"tag":"vless-reality","protocol":"vless","settings":{"vnext
 echo '{"outbounds":[{"tag":"vless-reality","protocol":"masque","settings":{"address":"mq.test","port":443},"streamSettings":{"network":"masque","tlsSettings":{"alpn":["h2"]},"masqueSettings":{"headers":{"Authorization":"sensitive-marker"}}}}]}' > "$fix/mq"
 touch "$fix/old"
 request GET health '.services.xray.masque==false and .vpnTunnel.transport=="udp" and .vpnTunnel.total==1 and .vpnTunnel.download=="↓ down.test:8443 h2"'
+jq '.routing={rules:[]}' "$fix/mq" > "$fix/check"
+request POST probe '.ok==false' < "$fix/check"
 request POST outbounds '.ok==false' < "$fix/mq"
 grep -q down.test "$live"
 rm "$fix/old"
+request POST probe '.ok and .validated' < "$fix/check"
+grep -q down.test "$live"
 request POST outbounds '.ok==true' < "$fix/mq"
 request GET health '.services.xray.masque and .vpnTunnel.host=="mq.test" and .vpnTunnel.transport=="tcp" and .vpnTunnel.total==1 and .vpnTunnel.established==1'
 echo '{"tunnel":{"protocol":"masque"}}' | request POST probe '.ok==false'
 test ! -f "$fix/verified"
 jq '{tunnel:.outbounds[0]}' "$live" | request POST probe '.ok and .tunnel'
 test -f "$fix/verified"
+echo '{"outbounds":[{"tag":"vless-reality","protocol":"loopback"},{"tag":"member-0"}]}' > "$live"
+echo '{"routing":{"balancers":[{"tag":"pool"}]}}' > "$fix/opt/etc/xray/configs/05_routing.json"
+jq '{tunnel:.outbounds[0],pool:.,routing:{balancers:[{tag:"pool"}]}}' "$live" > "$fix/pool"
+request POST probe '.ok and .tunnel' < "$fix/pool"
+jq '.pool.outbounds[1].tag="different"' "$fix/pool" | request POST probe '.ok==false'
+jq '.routing.rules=[]' "$fix/pool" | request POST probe '.ok==false'
 echo '{"outbounds":[{"tag":"vless-reality","protocol":"socks"}]}' > "$live"
 echo '{"outbounds":[{"tag":"proxy","type":"hysteria2","server":"hy.test","server_port":443}]}' > "$fix/opt/etc/sing-box/xkeen.json"
 request GET health '.vpnTunnel.host=="hy.test" and .vpnTunnel.transport=="udp" and .vpnTunnel.total==1'

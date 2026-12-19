@@ -85,6 +85,11 @@ test_candidate() (
     if [ "$PROTOCOL" = hysteria2 ]; then
       jq -e --slurpfile old "$LIVE_SB" '(.outbounds[] | select(.tag=="proxy")) !=
         ($old[0].outbounds[] | select(.tag=="proxy"))' "$CANDIDATE_DIR/singbox.json" >/dev/null || return 1
+    elif [ "$PROTOCOL" = xray-profile ]; then
+      # The loopback tag stays constant when a profile's members or routes change.
+      jq -e --slurpfile old "$LIVE_DIR/04_outbounds.json" --slurpfile routes "$LIVE_DIR/05_routing.json" \
+        --slurpfile next "$CANDIDATE_DIR/routing.json" '. != $old[0] or $routes[0] != $next[0]' \
+        "$CANDIDATE_DIR/outbounds.json" >/dev/null || return 1
     else
       jq -e --slurpfile old "$LIVE_DIR/04_outbounds.json" '(.outbounds[] | select(.tag=="vless-reality")) !=
         ($old[0].outbounds[] | select(.tag=="vless-reality"))' "$CANDIDATE_DIR/outbounds.json" >/dev/null || return 1
